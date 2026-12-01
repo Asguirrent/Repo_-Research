@@ -1,0 +1,703 @@
+---
+title: "Modelo de clases latentes con pertenencia según Q"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "")
+```
+
+ El modelo nuevo es **LCCM-Q** (inverso de LCCM-M2): la probabilidad de pertenecer a cada clase depende de Q, las
+mismas variables del hogar que usa el Skip-GNN y el logit M2, y dentro de cada clase solo hay una
+constante de adopción. Para compararlo se estiman también los tres logit y las especificaciones
+LCCM-Z, LCCM-M1 y LCCM-M2, con $S = 1, \dots, 4$ clases.
+
+
+## Archivos que usa
+
+Solo los datos crudos de Harvard Dataverse (`datav4.0`), los mismos que el notebook
+`skip_gnn_india.ipynb` de esta carpeta. Por defecto los busca en `../Harvard_database/datav4.0`; si
+están en otro lugar, cambie `RUTA_DATOS` abajo.
+
+| Archivo dentro de `datav4.0` | Para qué se usa |
+|---|---|
+| `Data/2. Demographics and Outcomes/household_characteristics.dta` | Variables del hogar |
+| `Matlab Replication/India Networks/MF{v}.csv` | Adopción (variable dependiente) |
+| `Data/1. Network Data/Adjacency Matrices/adj_allVillageRelationships_HH_vilno_{v}.csv` | Grafo y variables de red |
+| `Stata Replication/data/cross_sectional.dta` | Lista de las 43 aldeas con BSS |
+
+
+```{r paquetes}
+library(apollo)
+library(matrixStats)
+
+RUTA_DATOS <- Sys.getenv("RUTA_DATOS", "../Harvard_database/datav4.0")
+stopifnot(dir.exists(RUTA_DATOS))
+dir.create("resultados", showWarnings = FALSE)
+dir.create("salidas_lccm", showWarnings = FALSE)
+
+N_ARRANQUES <- 20        
+N_ARRANQUES_CV <- 8      
+SEMILLA <- 19
+```
+
+# Datos
+
+## Base de hogares
+
+Una fila por hogar de las 43 aldeas con BSS. Las variables se construyen igual que en el notebook de
+Python:
+
+- **Socioeconómicas (14):** cuartos y camas (truncados en 10), electricidad privada y del gobierno
+  (base: sin electricidad), letrina propia, techo de concreto o lámina, techo de teja, vivienda
+  propia, religión no hindú y casta (SC, ST, OBC, minoría, sin dato; base: casta general).
+- **De red:** log(1 + grado), proporción de vecinos líderes y distancia en saltos al líder más
+  cercano (6 si no hay camino). Se calculan sobre la red de todas las relaciones entre hogares,
+  simetrizada.
+- **Otras:** si el hogar fue encuestado y el logaritmo del número de hogares de la aldea.
+
+Los hogares líderes se usan para calcular las variables de red, pero no entran en la estimación:
+BSS los contactó directamente.
+
+```{r base}
+censo <- as.data.frame(haven::read_dta(
+  file.path(RUTA_DATOS, "Data/2. Demographics and Outcomes/household_characteristics.dta")))
+censo[] <- lapply(censo, as.vector)    
+ALDEAS <- sort(as.integer(haven::read_dta(
+  file.path(RUTA_DATOS, "Stata Replication/data/cross_sectional.dta"))$village))
+
+bloques <- list()
+for (v in ALDEAS) {
+  h <- censo[censo$village == v, ]
+  h <- h[order(h$adjmatrix_key), ]
+  adopcion <- read.table(file.path(RUTA_DATOS, sprintf("Matlab Replication/India Networks/MF%d.csv", v)))$V1
+  A <- as.matrix(read.csv(file.path(RUTA_DATOS, sprintf(
+    "Data/1. Network Data/Adjacency Matrices/adj_allVillageRelationships_HH_vilno_%d.csv", v)),
+    header = FALSE))
+  stopifnot(nrow(h) == length(adopcion), nrow(h) == nrow(A), all(h$adjmatrix_key == seq_len(nrow(h))))
+
+  A <- ((A + t(A)) > 0) * 1          # red no dirigida
+  dimnames(A) <- NULL
+  diag(A) <- 0
+  lider <- h$leader == 1
+  grado <- rowSums(A)
+  g <- igraph::graph_from_adjacency_matrix(A, mode = "undirected")
+  dist <- if (any(lider)) apply(igraph::distances(g, v = which(lider)), 2, min) else rep(Inf, nrow(A))
+
+  h$mf <- adopcion
+  h$grado <- grado
+  h$sh_vec_lider <- ifelse(grado > 0, as.vector(A[, lider, drop = FALSE] %*% rep(1, sum(lider))) /
+                             pmax(grado, 1), 0)
+  h$dist_lider <- ifelse(is.infinite(dist), 6, dist)
+  h$n_hogares_aldea <- nrow(h)
+  bloques[[as.character(v)]] <- h
+}
+base <- do.call(rbind, bloques)
+
+# %in% en lugar de == para que un dato faltante cuente como "no" (0) y no como NA
+base$electricidad_privada <- as.numeric(base$electricity %in% 1)
+base$electricidad_gob <- as.numeric(base$electricity %in% 2)
+base$letrina_propia <- as.numeric(base$latrine %in% 1)
+base$techo_rcc_o_lamina <- as.numeric(base$rooftype5 %in% 1 | base$rooftype4 %in% 1)
+base$techo_teja <- as.numeric(base$rooftype2 %in% 1)
+base$vivienda_propia <- as.numeric(base$ownrent %in% 1)
+base$no_hindu <- as.numeric(!(base$hohreligion %in% 1))
+casta <- ifelse(base$castesubcaste == "", "SIN_DATO", base$castesubcaste)
+base$casta_sc <- as.numeric(casta == "SCHEDULE CASTE")
+base$casta_st <- as.numeric(casta == "SCHEDULE TRIBE")
+base$casta_obc <- as.numeric(casta == "OBC")
+base$casta_minoria <- as.numeric(casta == "MINORITY")
+base$casta_sin_dato <- as.numeric(casta == "SIN_DATO")
+base$cuartos <- pmin(base$room_no, 10)
+base$camas <- pmin(base$bed_no, 10)
+base$encuestado <- as.numeric(base$hhSurveyed)
+base$log_grado <- log1p(base$grado)
+base$log_hogares_aldea <- log(base$n_hogares_aldea)
+
+d <- as.data.frame(base[base$leader == 0, ])
+rownames(d) <- NULL
+y <- d$mf
+N <- nrow(d)
+cat("Nodos:", nrow(base), "  Hogares no líderes (muestra de estimación):", N,
+    "  Aldeas:", length(unique(d$village)), "  Adopción:", round(mean(y), 3), "\n")
+```
+
+## Variables de cada especificación
+
+Q es el mismo conjunto de variables del logit M2 y del Skip-GNN (en el Skip-GNN Q también incluye
+`lider`, pero esa columna vale 0 en todos los hogares de la muestra y no aporta nada aquí).
+
+```{r variables}
+SES <- c("cuartos", "camas", "electricidad_privada", "electricidad_gob", "letrina_propia",
+         "techo_rcc_o_lamina", "techo_teja", "vivienda_propia", "no_hindu",
+         "casta_sc", "casta_st", "casta_obc", "casta_minoria", "casta_sin_dato")
+RED <- c("log_grado", "sh_vec_lider", "dist_lider")
+Q <- c(SES, RED, "encuestado", "log_hogares_aldea")
+
+# x: variables dentro de cada clase (utilidad de adoptar); z: variables de la pertenencia
+ESPECS <- list(
+  "LCCM-Z"  = list(x = c(RED, "encuestado", "log_hogares_aldea"), z = SES),
+  "LCCM-M1" = list(x = c(SES, "log_hogares_aldea"),              z = character(0)),
+  "LCCM-M2" = list(x = Q,                                         z = character(0)),
+  "LCCM-Q"  = list(x = character(0),                              z = Q)
+)
+```
+
+## Pliegues para la validación fuera de muestra
+
+La validación deja aldeas completas fuera: se estima con 4/5 de las aldeas y se predice en las
+restantes, cinco veces. Se usan los mismos cinco pliegues que en los resultados de Python
+(`GroupKFold` de scikit-learn, que reparte las aldeas para balancear el número de hogares). Como ese
+reparto depende de cómo se desempatan aldeas del mismo tamaño, se fija aquí explícitamente.
+
+```{r pliegues}
+PLIEGUE_ALDEA <- c(
+  `1` = 1, `2` = 3, `3` = 4, `4` = 3, `6` = 3, `9` = 1, `12` = 4, `15` = 1, `19` = 1, `20` = 2,
+  `21` = 2, `23` = 2, `24` = 3, `25` = 4, `29` = 3, `31` = 0, `32` = 4, `33` = 2, `36` = 2,
+  `39` = 1, `42` = 4, `43` = 0, `45` = 2, `46` = 0, `47` = 1, `48` = 2, `50` = 0, `51` = 1,
+  `52` = 1, `55` = 1, `57` = 4, `59` = 2, `60` = 0, `62` = 0, `64` = 3, `65` = 4, `67` = 0,
+  `68` = 0, `70` = 3, `71` = 3, `72` = 0, `73` = 4, `75` = 3)
+pliegue <- PLIEGUE_ALDEA[as.character(d$village)]
+table(pliegue)
+```
+
+Funciones de evaluación: log-verosimilitud promedio por hogar y AUC.
+
+```{r metricas}
+ll_por_hogar <- function(y, p) {
+  p <- pmin(pmax(p, 1e-9), 1 - 1e-9)
+  mean(y * log(p) + (1 - y) * log(1 - p))
+}
+auc <- function(y, p) {           # estadístico de Mann-Whitney
+  r <- rank(p); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+estandarizar <- function(M, ref) {   # media y desviación (poblacional) de `ref`
+  mu <- colMeans(ref); sd <- sqrt(colMeans(sweep(ref, 2, mu)^2)); sd[sd == 0] <- 1
+  sweep(sweep(M, 2, mu), 2, sd, "/")
+}
+matriz <- function(datos, vars) as.matrix(datos[, vars, drop = FALSE])
+```
+
+# Logit
+
+Los tres logit de referencia, estimados con `glm`:
+
+- **M1:** las 14 socioeconómicas y el tamaño de la aldea.
+- **M2:** M1 más las variables de red y `encuestado` (es decir, Q).
+- **M3:** M2 con efectos fijos de aldea en lugar del tamaño de la aldea. No se valida fuera de
+  muestra porque sus efectos fijos no existen para una aldea nueva.
+
+```{r logit}
+formula_logit <- function(vars) reformulate(vars, response = "mf")
+logits <- list(
+  M1 = glm(formula_logit(c(SES, "log_hogares_aldea")), family = binomial, data = d),
+  M2 = glm(formula_logit(Q), family = binomial, data = d),
+  M3 = glm(formula_logit(c(SES, RED, "encuestado", "factor(village)")), family = binomial, data = d))
+
+# Fuera de muestra: se reestima en cada pliegue y se predice en las aldeas que quedaron fuera
+fuera_muestra_logit <- function(vars) {
+  p <- numeric(N)
+  for (k in 0:4) {
+    m <- glm(formula_logit(vars), family = binomial, data = d[pliegue != k, ])
+    p[pliegue == k] <- predict(m, newdata = d[pliegue == k, ], type = "response")
+  }
+  p
+}
+p_logit <- list(M1 = fuera_muestra_logit(c(SES, "log_hogares_aldea")), M2 = fuera_muestra_logit(Q))
+p_const <- numeric(N)
+for (k in 0:4) p_const[pliegue == k] <- mean(y[pliegue != k])
+
+summary(logits$M2)$coefficients |> round(3)
+```
+
+```{r logit_tabla}
+fila_logit <- function(nombre, m, p) {
+  k <- length(coef(m)); ll <- as.numeric(logLik(m))
+  data.frame(modelo = nombre, LL = ll, parametros = k, AIC = -2 * ll + 2 * k,
+             BIC = -2 * ll + k * log(N),
+             LL_hogar_fm = if (is.null(p)) NA else ll_por_hogar(y, p),
+             AUC_fm = if (is.null(p)) NA else auc(y, p))
+}
+tabla_logit <- rbind(
+  data.frame(modelo = "Solo constante", LL = NA, parametros = 1, AIC = NA, BIC = NA,
+             LL_hogar_fm = ll_por_hogar(y, p_const), AUC_fm = 0.5),
+  fila_logit("Logit M1 (socioeconómicas)", logits$M1, p_logit$M1),
+  fila_logit("Logit M2 (+ red)", logits$M2, p_logit$M2),
+  fila_logit("Logit M3 (+ efectos fijos)", logits$M3, NULL))
+knitr::kable(tabla_logit, digits = 4)
+lr <- 2 * (logLik(logits$M2) - logLik(logits$M1))
+cat("Prueba LR M1 vs M2:", round(lr, 1), "con 4 g.l., p =",
+    signif(pchisq(lr, 4, lower.tail = FALSE), 3), "\n")
+```
+
+# Modelos de clases latentes
+
+## Especificación
+
+Con $S$ clases, la probabilidad de que el hogar $n$ adopte es
+
+$$P(y_n = 1) = \sum_{s=1}^{S} \pi_{ns}\, \sigma(\alpha_s + \beta_s' x_n), \qquad
+\pi_{ns} = \frac{\exp(\delta_s + \gamma_s' z_n)}{\sum_{r=1}^{S} \exp(\delta_r + \gamma_r' z_n)},$$
+
+con la última clase como referencia ($\delta_S = 0$, $\gamma_S = 0$). Las cuatro especificaciones
+difieren en qué variables van en $x$ (dentro de cada clase) y en $z$ (pertenencia):
+
+| Especificación | Dentro de cada clase ($x$) | Pertenencia ($z$) |
+|---|---|---|
+| LCCM-Z | red, encuestado, tamaño de la aldea | 14 socioeconómicas |
+| LCCM-M1 | variables del logit M1 | solo constante |
+| LCCM-M2 | variables del logit M2 (Q) | solo constante |
+| **LCCM-Q** | **solo constante** | **Q** |
+
+**LCCM-Q** es el LCCM que corresponde al Skip-GNN cuando no hay atributos de la alternativa: Q
+decide a qué tipo de hogar se pertenece, y los tipos solo difieren en su tasa de adopción
+$\sigma(\alpha_s)$. Con dos clases la probabilidad queda
+$P(y_n=1) = \sigma(\alpha_B) + [\sigma(\alpha_A) - \sigma(\alpha_B)]\,\sigma(\delta + \gamma' Q_n)$:
+un logit en Q con piso y techo distintos de 0 y 1. Como cada hogar toma una sola decisión, las
+clases se identifican solo por esa forma, así que hay que mirar con cuidado si la segunda clase es
+real o si el modelo se reduce a un logit.
+
+Con $S = 1$ las variables de pertenencia no entran: LCCM-M1 y LCCM-M2 son los logit M1 y M2, LCCM-Z es
+un logit solo con las variables de red, y LCCM-Q es un modelo con solo la constante.
+
+## Estimación
+
+La verosimilitud de un LCCM tiene varios óptimos locales, así que cada modelo se estima desde
+`N_ARRANQUES` puntos de partida aleatorios y se guarda el mejor. Las constantes de clase parten de
+$\log(\bar y/(1-\bar y))$ más un ruido $N(0,1)$ y los demás parámetros de un $N(0, 0.5)$; las
+variables están estandarizadas.
+
+Para la selección del número de clases se necesitan 16 modelos (4 especificaciones por 4 valores
+de $S$), cada uno con 20 arranques en la muestra completa y 8 en cada uno de los 5 pliegues: más
+de mil estimaciones. Con Apollo eso tardaría muchas horas, así que aquí se usa una función propia,
+`ajustar_lccm`, que maximiza la misma verosimilitud con L-BFGS y gradiente analítico. La sección 5
+estima los modelos de 2 clases en Apollo desde el óptimo de `ajustar_lccm` y comprueba que llegan
+a la misma log-verosimilitud.
+
+```{r funciones_lccm}
+ajustar_lccm <- function(X, Z, y, S, n_arranques = N_ARRANQUES, semilla = SEMILLA) {
+  X1 <- cbind(1, X); Z1 <- cbind(1, Z)
+  kx <- ncol(X1); kz <- ncol(Z1); npar <- S * kx + (S - 1) * kz
+  desempacar <- function(th) {
+    B <- matrix(th[seq_len(S * kx)], S, kx, byrow = TRUE)            
+    G <- matrix(0, S, kz)                                            
+    if (S > 1) G[1:(S - 1), ] <- matrix(th[-seq_len(S * kx)], S - 1, kz, byrow = TRUE)
+    list(B = B, G = G)
+  }
+  
+  ultimo <- new.env()
+  calcular <- function(th) {
+    if (!is.null(ultimo$th) && identical(th, ultimo$th)) return(ultimo$res)
+    p <- desempacar(th)
+    eta <- X1 %*% t(p$B)                                             # n x S
+    logp <- y * plogis(eta, log.p = TRUE) + (1 - y) * plogis(-eta, log.p = TRUE)
+    U <- Z1 %*% t(p$G)
+    logpi <- U - rowLogSumExps(U)
+    lj <- logpi + logp
+    ll <- rowLogSumExps(lj)
+    h <- exp(lj - ll)                                                 
+    gB <- t(h * (y - plogis(eta))) %*% X1
+    gG <- t(h - exp(logpi)) %*% Z1
+    grad <- c(t(gB), if (S > 1) t(gG[1:(S - 1), , drop = FALSE]))
+    ultimo$th <- th
+    ultimo$res <- list(f = -sum(ll), g = -grad)
+    ultimo$res
+  }
+  set.seed(semilla)
+  ybar <- mean(y)
+  lls <- numeric(0); mejor <- NULL
+  for (r in seq_len(if (S == 1) 1 else n_arranques)) {
+    th0 <- rnorm(npar, 0, 0.5)
+    th0[seq(1, S * kx, by = kx)] <- log(ybar / (1 - ybar)) + rnorm(S)
+    o <- optim(th0, function(th) calcular(th)$f, function(th) calcular(th)$g,
+               method = "L-BFGS-B", control = list(maxit = 5000, factr = 1e5))
+    lls <- c(lls, -o$value)
+    if (is.null(mejor) || o$value < mejor$value) mejor <- o
+  }
+  c(desempacar(mejor$par), list(theta = mejor$par, ll = -mejor$value, npar = npar, lls = lls, S = S))
+}
+
+probabilidades <- function(fit, X, Z) {
+  eta <- cbind(1, X) %*% t(fit$B)
+  U <- cbind(1, Z) %*% t(fit$G)
+  pi <- exp(U - rowLogSumExps(U))
+  list(p_clase = plogis(eta), pi = pi, p = rowSums(pi * plogis(eta)))
+}
+
+posteriores <- function(fit, X, Z, y) {
+  eta <- cbind(1, X) %*% t(fit$B)
+  U <- cbind(1, Z) %*% t(fit$G)
+  lj <- U - rowLogSumExps(U) + y * plogis(eta, log.p = TRUE) + (1 - y) * plogis(-eta, log.p = TRUE)
+  exp(lj - rowLogSumExps(lj))
+}
+
+# Guarda el resultado en salidas_lccm/ y lo reutiliza si ya existe
+con_respaldo <- function(nombre, expr) {
+  f <- file.path("salidas_lccm", paste0(nombre, ".rds"))
+  if (file.exists(f)) return(readRDS(f))
+  res <- expr
+  saveRDS(res, f)
+  res
+}
+```
+
+## Selección del número de clases
+
+Para cada especificación y cada $S$ se calcula:
+
+- **LL**, número de parámetros y **BIC** $= -2\,LL + k \log N$, en la muestra completa.
+- **Entropía relativa** $= 1 - E/(N \log S)$, con $E$ la entropía de las probabilidades posteriores
+  de clase. Cerca de 1 significa que cada hogar queda asignado con claridad a una clase.
+- **% arranques**: porcentaje de los 20 arranques que llega a menos de 0.5 unidades del mejor LL.
+- **LL por hogar y AUC fuera de muestra**, con los cinco pliegues por aldea. Las variables del
+  pliegue que se predice se estandarizan con la media y la desviación de las aldeas de estimación.
+  En una aldea nueva no se observa la decisión, así que se predice con las probabilidades de clase a
+  priori $\pi_{ns}$.
+
+```{r seleccion}
+filas_sel <- list()
+for (esp in names(ESPECS)) {
+  xv <- ESPECS[[esp]]$x; zv <- ESPECS[[esp]]$z
+  for (S in 1:4) {
+    res <- con_respaldo(sprintf("sel_%s_S%d", esp, S), {
+      X <- estandarizar(matriz(d, xv), matriz(d, xv))
+      Z <- estandarizar(matriz(d, zv), matriz(d, zv))
+      fit <- ajustar_lccm(X, Z, y, S)
+      p_fm <- numeric(N)
+      for (k in 0:4) {
+        en <- pliegue != k; fu <- pliegue == k
+        fit_k <- ajustar_lccm(estandarizar(matriz(d[en, ], xv), matriz(d[en, ], xv)),
+                              estandarizar(matriz(d[en, ], zv), matriz(d[en, ], zv)),
+                              y[en], S, n_arranques = N_ARRANQUES_CV)
+        p_fm[fu] <- probabilidades(fit_k, estandarizar(matriz(d[fu, ], xv), matriz(d[en, ], xv)),
+                                   estandarizar(matriz(d[fu, ], zv), matriz(d[en, ], zv)))$p
+      }
+      list(fit = fit, p_fm = p_fm, X = X, Z = Z)
+    })
+    fit <- res$fit
+    h <- posteriores(fit, res$X, res$Z, y)
+    ent <- -sum(h * log(pmax(h, 1e-300)))
+    filas_sel[[paste(esp, S)]] <- data.frame(
+      especificacion = esp, S = S, LL = fit$ll, parametros = fit$npar,
+      BIC = -2 * fit$ll + fit$npar * log(N),
+      entropia = if (S > 1) 1 - ent / (N * log(S)) else NA,
+      pct_arranques = 100 * mean(fit$lls > fit$ll - 0.5),
+      clase_mas_pequena = min(colMeans(probabilidades(fit, res$X, res$Z)$pi)),
+      LL_hogar_fm = ll_por_hogar(y, res$p_fm), AUC_fm = auc(y, res$p_fm))
+  }
+}
+tabla_sel <- do.call(rbind, filas_sel); rownames(tabla_sel) <- NULL
+knitr::kable(tabla_sel, digits = 4)
+```
+
+Con $S = 1$, LCCM-Q es un modelo con solo la constante. Su AUC fuera de muestra no es exactamente
+0.5 porque la constante estimada cambia de un pliegue a otro, no porque ordene a los hogares.
+
+`clase_mas_pequena` es la participación promedio de la clase más pequeña. Una clase con menos de
+1 % de los hogares suele ser una clase espuria: unos pocos hogares con coeficientes que divergen.
+
+```{r seleccion_eleccion}
+do.call(rbind, lapply(split(tabla_sel, tabla_sel$especificacion), function(t)
+  data.frame(especificacion = t$especificacion[1], S_menor_BIC = t$S[which.min(t$BIC)],
+             S_mejor_fuera_de_muestra = t$S[which.max(t$LL_hogar_fm)])))
+```
+
+```{r seleccion_grafica, fig.width = 10, fig.height = 3.6}
+op <- par(mfrow = c(1, 2), mar = c(4, 4.5, 2, 1))
+cols <- c("LCCM-Z" = "#2a78d6", "LCCM-M1" = "#eb6834", "LCCM-M2" = "#1baf7a", "LCCM-Q" = "#eda100")
+for (crit in c("BIC", "LL_hogar_fm")) {
+  plot(NA, xlim = c(1, 4), ylim = range(tabla_sel[[crit]]), xaxt = "n", xlab = "Número de clases (S)",
+       ylab = if (crit == "BIC") "BIC (menor es mejor)" else "LL por hogar fuera de muestra (mayor es mejor)")
+  axis(1, at = 1:4)
+  for (esp in names(ESPECS)) {
+    t <- tabla_sel[tabla_sel$especificacion == esp, ]
+    lines(t$S, t[[crit]], type = "b", pch = 19, col = cols[esp])
+  }
+  if (crit == "BIC") legend("topleft", names(cols), col = cols, pch = 19, lty = 1, bty = "n", cex = 0.85)
+}
+par(op)
+```
+
+# Tablas
+
+En negrita: el menor BIC y la mejor LL fuera de muestra de cada especificación (en la tabla de los
+logit, también el mejor AUC). Las dos tablas se guardan además en CSV en `resultados/`.
+
+```{r tablas_funciones}
+fmt <- function(x, dig, negrita = FALSE) {
+  txt <- ifelse(is.na(x), "", formatC(x, format = "f", digits = dig))
+  ifelse(negrita & !is.na(x), paste0("**", txt, "**"), txt)
+}
+```
+
+## Selección del número de clases en las cuatro especificaciones
+
+```{r tabla_seleccion}
+partes <- lapply(names(ESPECS), function(esp) {
+  t <- tabla_sel[tabla_sel$especificacion == esp, ]
+  data.frame(
+    "Especificación" = ifelse(seq_len(nrow(t)) == 1, esp, ""),
+    "S" = t$S,
+    "LL" = fmt(t$LL, 1),
+    "Parámetros" = t$parametros,
+    "BIC" = fmt(t$BIC, 1, t$BIC == min(t$BIC)),
+    "Entropía" = fmt(t$entropia, 2),
+    "% arranques" = fmt(t$pct_arranques, 0),
+    "LL/hogar f.m." = fmt(t$LL_hogar_fm, 4, t$LL_hogar_fm == max(t$LL_hogar_fm)),
+    "AUC f.m." = fmt(t$AUC_fm, 3),
+    check.names = FALSE)
+})
+knitr::kable(do.call(rbind, partes), align = "llrrrrrrr",
+             caption = "Selección del número de clases en las cuatro especificaciones")
+write.csv(tabla_sel, "resultados/tabla_seleccion_clases.csv", row.names = FALSE)
+```
+
+Entropía: entropía relativa. % arranques: porcentaje de los `r N_ARRANQUES` arranques aleatorios
+que llegan al mejor LL. f.m.: fuera de muestra.
+
+## Ajuste de los logit
+
+```{r tabla_ajuste_logit}
+t <- tabla_logit
+knitr::kable(data.frame(
+  "Modelo" = t$modelo,
+  "LL" = fmt(t$LL, 1),
+  "Parámetros" = t$parametros,
+  "AIC" = fmt(t$AIC, 1),
+  "BIC" = fmt(t$BIC, 1, t$BIC %in% min(t$BIC, na.rm = TRUE)),
+  "LL/hogar f.m." = fmt(t$LL_hogar_fm, 4, t$LL_hogar_fm %in% max(t$LL_hogar_fm, na.rm = TRUE)),
+  "AUC f.m." = fmt(t$AUC_fm, 3, t$AUC_fm %in% max(t$AUC_fm, na.rm = TRUE)),
+  check.names = FALSE), align = "lrrrrrr", caption = "Ajuste de los modelos logit")
+write.csv(tabla_logit, "resultados/tabla_ajuste_logit.csv", row.names = FALSE)
+```
+
+f.m.: fuera de muestra. M3 no se valida fuera de muestra porque sus efectos fijos no existen para
+aldeas nuevas.
+
+# LCCM-Q y LCCM-Z de 2 clases en Apollo
+
+
+Cada hogar es su propio individuo (`indivID = hhid`), así que los errores robustos son por hogar.
+
+```{r apollo_datos}
+# Base para Apollo: identificador, decisión y variables estandarizadas con prefijo s_
+# `uno` es una columna de unos: en LCCM-Q la utilidad de cada clase es solo una constante y Apollo
+# necesita que sea un vector con un valor por hogar
+dz <- data.frame(hhid = as.vector(d$hhid), village = as.vector(d$village), mf = d$mf, uno = 1)
+for (v in Q) {
+  x <- d[[v]]; dz[[paste0("s_", v)]] <- (x - mean(x)) / sqrt(mean((x - mean(x))^2))
+}
+
+# Punto de partida para Apollo desde ajustar_lccm (S = 2), con A = la clase de mayor adopción.
+# Si en ajustar_lccm la clase 1 adopta menos, se intercambian las clases y cambia el signo de la
+# pertenencia (la referencia pasa a ser la otra clase).
+inicio_apollo <- function(fit) {
+  B <- fit$B; g <- fit$G[1, ]
+  if (B[1, 1] < B[2, 1]) { B <- B[2:1, , drop = FALSE]; g <- -g }
+  list(A = B[1, ], B = B[2, ], g = g)
+}
+```
+
+## LCCM-Q
+
+```{r apollo_Q}
+apollo_initialise()
+database <- dz
+apollo_control <- list(modelName = "lccm_Q_2clases",
+                       modelDescr = "LCCM-Q: solo constante dentro de cada clase, pertenencia con Q",
+                       indivID = "hhid", nCores = 1, outputDirectory = "salidas_lccm")
+ini <- inicio_apollo(readRDS("salidas_lccm/sel_LCCM-Q_S2.rds")$fit)
+apollo_beta <- c(asc_A = ini$A[1], asc_B = ini$B[1], delta_A = ini$g[1],
+                 setNames(ini$g[-1], paste0("gA_", Q)))
+apollo_fixed <- c()
+
+apollo_lcPars <- function(apollo_beta, apollo_inputs) {
+  lcpars <- list()
+  WA <- delta_A + gA_cuartos * s_cuartos + gA_camas * s_camas +
+        gA_electricidad_privada * s_electricidad_privada +
+        gA_electricidad_gob * s_electricidad_gob + gA_letrina_propia * s_letrina_propia +
+        gA_techo_rcc_o_lamina * s_techo_rcc_o_lamina + gA_techo_teja * s_techo_teja +
+        gA_vivienda_propia * s_vivienda_propia + gA_no_hindu * s_no_hindu +
+        gA_casta_sc * s_casta_sc + gA_casta_st * s_casta_st + gA_casta_obc * s_casta_obc +
+        gA_casta_minoria * s_casta_minoria + gA_casta_sin_dato * s_casta_sin_dato +
+        gA_log_grado * s_log_grado + gA_sh_vec_lider * s_sh_vec_lider +
+        gA_dist_lider * s_dist_lider + gA_encuestado * s_encuestado +
+        gA_log_hogares_aldea * s_log_hogares_aldea
+  classAlloc_settings <- list(classes = c(A = 1, B = 2), utilities = list(A = WA, B = 0),
+                              componentName = "pertenencia")
+  lcpars[["pi_values"]] <- apollo_classAlloc(classAlloc_settings)
+  return(lcpars)
+}
+
+apollo_inputs <- apollo_validateInputs()
+
+apollo_probabilities <- function(apollo_beta, apollo_inputs, functionality = "estimate") {
+  apollo_attach(apollo_beta, apollo_inputs)
+  on.exit(apollo_detach(apollo_beta, apollo_inputs))
+  P <- list()
+  mnl_A <- list(alternatives = c(adopta = 1, no = 0), avail = list(adopta = 1, no = 1), choiceVar = mf,
+                utilities = list(adopta = asc_A * uno, no = 0), componentName = "clase_A")
+  mnl_B <- list(alternatives = c(adopta = 1, no = 0), avail = list(adopta = 1, no = 1), choiceVar = mf,
+                utilities = list(adopta = asc_B * uno, no = 0), componentName = "clase_B")
+  P[["clase_A"]] <- apollo_mnl(mnl_A, functionality)
+  P[["clase_B"]] <- apollo_mnl(mnl_B, functionality)
+  lc_settings <- list(inClassProb = P, classProb = pi_values, componentName = "lc")
+  P[["model"]] <- apollo_lc(lc_settings, apollo_inputs, functionality)
+  P <- apollo_prepareProb(P, apollo_inputs, functionality)
+  return(P)
+}
+
+lccm_Q <- con_respaldo("apollo_lccm_Q", apollo_estimate(
+  apollo_beta, apollo_fixed, apollo_probabilities, apollo_inputs,
+  estimate_settings = list(writeIter = FALSE, silent = TRUE)))
+apollo_modelOutput(lccm_Q, modelOutput_settings = list(printPVal = 2))
+cat("LL Apollo:", round(lccm_Q$maximum, 2), "   LL ajustar_lccm:",
+    round(readRDS("salidas_lccm/sel_LCCM-Q_S2.rds")$fit$ll, 2), "\n")
+```
+
+Si algún coeficiente de pertenencia crece sin límite (en valor absoluto mayor que 10), la matriz
+hessiana es singular y Apollo no puede calcular errores estándar para ningún parámetro. Pasa cuando
+un grupo pequeño de hogares queda asignado con certeza a una clase (separación en el modelo de
+pertenencia). En ese caso se vuelve a estimar el modelo con esos coeficientes fijos en su valor, lo
+que no cambia la verosimilitud y permite tener errores estándar para el resto.
+
+```{r apollo_Q_fijo}
+divergen <- names(lccm_Q$estimate)[abs(lccm_Q$estimate) > 10]
+cat("Coeficientes que divergen:", if (length(divergen)) paste(divergen, collapse = ", ") else "ninguno", "\n")
+if (length(divergen) > 0) {
+  apollo_beta <- lccm_Q$estimate
+  apollo_fixed <- divergen
+  apollo_inputs <- apollo_validateInputs()
+  lccm_Q <- con_respaldo("apollo_lccm_Q_fijo", apollo_estimate(
+    apollo_beta, apollo_fixed, apollo_probabilities, apollo_inputs,
+    estimate_settings = list(writeIter = FALSE, silent = TRUE)))
+  apollo_modelOutput(lccm_Q, modelOutput_settings = list(printPVal = 2))
+}
+```
+
+Tamaño de cada clase, adopción dentro de cada clase y perfil de los hogares (promedio de cada
+variable ponderado por la probabilidad posterior de estar en la clase):
+
+```{r perfil_Q}
+perfil_clases <- function(modelo, vars) {
+  pi <- apollo_lcUnconditionals(modelo, apollo_probabilities, apollo_inputs)[["pi_values"]]
+  post <- as.matrix(apollo_lcConditionals(modelo, apollo_probabilities, apollo_inputs)[, -1])
+  e <- modelo$estimate
+  resumen <- data.frame(clase = c("A", "B"),
+                        participacion_a_priori = c(mean(pi[[1]]), mean(pi[[2]])),
+                        participacion_posterior = colMeans(post),
+                        adopcion_en_la_clase = plogis(c(e["asc_A"], e["asc_B"])),
+                        adopcion_observada_ponderada = colSums(post * d$mf) / colSums(post))
+  perfil <- sapply(1:2, function(s) colSums(post[, s] * d[, vars]) / sum(post[, s]))
+  colnames(perfil) <- c("clase_A", "clase_B")
+  list(resumen = resumen, perfil = perfil)
+}
+pf_Q <- perfil_clases(lccm_Q, Q)
+knitr::kable(pf_Q$resumen, digits = 3)
+knitr::kable(pf_Q$perfil, digits = 3)
+```
+
+## LCCM-Z
+
+```{r apollo_Z}
+apollo_initialise()
+database <- dz
+apollo_control <- list(modelName = "lccm_Z_2clases",
+                       modelDescr = "LCCM-Z: red dentro de cada clase, pertenencia con socioeconómicas",
+                       indivID = "hhid", nCores = 1, outputDirectory = "salidas_lccm")
+XZ <- ESPECS[["LCCM-Z"]]$x
+ini <- inicio_apollo(readRDS("salidas_lccm/sel_LCCM-Z_S2.rds")$fit)
+apollo_beta <- c(asc_A = ini$A[1], setNames(ini$A[-1], paste0("bA_", XZ)),
+                 asc_B = ini$B[1], setNames(ini$B[-1], paste0("bB_", XZ)),
+                 delta_A = ini$g[1], setNames(ini$g[-1], paste0("gA_", SES)))
+apollo_fixed <- c()
+
+apollo_lcPars <- function(apollo_beta, apollo_inputs) {
+  lcpars <- list()
+  WA <- delta_A + gA_cuartos * s_cuartos + gA_camas * s_camas +
+        gA_electricidad_privada * s_electricidad_privada +
+        gA_electricidad_gob * s_electricidad_gob + gA_letrina_propia * s_letrina_propia +
+        gA_techo_rcc_o_lamina * s_techo_rcc_o_lamina + gA_techo_teja * s_techo_teja +
+        gA_vivienda_propia * s_vivienda_propia + gA_no_hindu * s_no_hindu +
+        gA_casta_sc * s_casta_sc + gA_casta_st * s_casta_st + gA_casta_obc * s_casta_obc +
+        gA_casta_minoria * s_casta_minoria + gA_casta_sin_dato * s_casta_sin_dato
+  classAlloc_settings <- list(classes = c(A = 1, B = 2), utilities = list(A = WA, B = 0),
+                              componentName = "pertenencia")
+  lcpars[["pi_values"]] <- apollo_classAlloc(classAlloc_settings)
+  return(lcpars)
+}
+
+apollo_inputs <- apollo_validateInputs()
+
+apollo_probabilities <- function(apollo_beta, apollo_inputs, functionality = "estimate") {
+  apollo_attach(apollo_beta, apollo_inputs)
+  on.exit(apollo_detach(apollo_beta, apollo_inputs))
+  P <- list()
+  VA <- asc_A + bA_log_grado * s_log_grado + bA_sh_vec_lider * s_sh_vec_lider +
+        bA_dist_lider * s_dist_lider + bA_encuestado * s_encuestado +
+        bA_log_hogares_aldea * s_log_hogares_aldea
+  VB <- asc_B + bB_log_grado * s_log_grado + bB_sh_vec_lider * s_sh_vec_lider +
+        bB_dist_lider * s_dist_lider + bB_encuestado * s_encuestado +
+        bB_log_hogares_aldea * s_log_hogares_aldea
+  mnl_A <- list(alternatives = c(adopta = 1, no = 0), avail = list(adopta = 1, no = 1), choiceVar = mf,
+                utilities = list(adopta = VA, no = 0), componentName = "clase_A")
+  mnl_B <- list(alternatives = c(adopta = 1, no = 0), avail = list(adopta = 1, no = 1), choiceVar = mf,
+                utilities = list(adopta = VB, no = 0), componentName = "clase_B")
+  P[["clase_A"]] <- apollo_mnl(mnl_A, functionality)
+  P[["clase_B"]] <- apollo_mnl(mnl_B, functionality)
+  lc_settings <- list(inClassProb = P, classProb = pi_values, componentName = "lc")
+  P[["model"]] <- apollo_lc(lc_settings, apollo_inputs, functionality)
+  P <- apollo_prepareProb(P, apollo_inputs, functionality)
+  return(P)
+}
+
+lccm_Z <- con_respaldo("apollo_lccm_Z", apollo_estimate(
+  apollo_beta, apollo_fixed, apollo_probabilities, apollo_inputs,
+  estimate_settings = list(writeIter = FALSE, silent = TRUE)))
+apollo_modelOutput(lccm_Z, modelOutput_settings = list(printPVal = 2))
+cat("LL Apollo:", round(lccm_Z$maximum, 2), "   LL ajustar_lccm:",
+    round(readRDS("salidas_lccm/sel_LCCM-Z_S2.rds")$fit$ll, 2), "\n")
+```
+
+```{r perfil_Z}
+pf_Z <- perfil_clases(lccm_Z, c(SES, XZ))
+knitr::kable(pf_Z$resumen, digits = 3)
+knitr::kable(pf_Z$perfil, digits = 3)
+```
+
+# Resultados
+
+
+1. **Los modelos de referencia reproducen los resultados anteriores.** Los tres logit dan la misma
+   log-verosimilitud que en Python y en Apollo (−3768.6, −3737.6 y −3616.6), y las mismas métricas
+   fuera de muestra. En los LCCM, las columnas dentro de muestra coinciden con los resultados
+   anteriores para $S \leq 2$ en LCCM-Z. Con más clases, y en LCCM-M1 y LCCM-M2 desde $S = 2$, la
+   verosimilitud tiene muchos óptimos locales y los arranques aleatorios de R no son los de Python,
+   así que algunos valores cambian un poco (también las columnas fuera de muestra, que se estiman
+   de nuevo en cada pliegue). El número de clases que elige cada criterio no cambia.
+   
+2. **LCCM-Q elige dos clases**, por BIC y fuera de muestra:
+   - **Clase A** (34 % de los hogares): adopción de 36 %.
+   - **Clase B** (66 %): adopción de 8 %.
+
+   Tienen más probabilidad de estar en la clase A los hogares más conectados (log del grado), los
+   de menos recursos (sin electricidad privada ni letrina propia), los de castas SC, ST y OBC o sin
+   dato de casta (frente a la casta general), los de aldeas más pequeñas y los no encuestados. Los
+   408 hogares no hindúes quedan todos en la clase A: su coeficiente crece sin límite, y por eso se
+   fija para calcular los errores estándar.
+3. **LCCM-Q y LCCM-Z encuentran la misma segmentación.** Por caminos distintos (Q completo en la
+   pertenencia, o socioeconómicas en la pertenencia y red dentro de cada clase), los dos separan un
+   grupo de cerca de 35–40 % de los hogares, más pobres y de castas bajas, con una adopción de
+   alrededor de 36 %, del resto, que casi no adopta. El perfil de las clases es casi igual en los
+   dos modelos.
+4. **LCCM-Q no mejora al logit M2.** Con las mismas variables y dos parámetros más, gana 5.5
+   unidades de log-verosimilitud (−3732.1 frente a −3737.6), pero su BIC es mayor (7663.1 frente a
+   7656.1) y fuera de muestra queda un poco por debajo (−0.4539 frente a −0.4531 por hogar; AUC
+   0.616 frente a 0.620). La entropía relativa de 0.42 indica que las clases no separan con
+   claridad a los hogares. Es la misma conclusión que con el Skip-GNN: con una sola decisión por
+   hogar y una señal débil, las formas más flexibles no le ganan al logit en aldeas nuevas.
