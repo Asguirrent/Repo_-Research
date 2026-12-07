@@ -35,7 +35,7 @@ están en otro lugar, cambie `RUTA_DATOS` abajo.
 library(apollo)
 library(matrixStats)
 
-RUTA_DATOS <- Sys.getenv("RUTA_DATOS", "../Harvard_database/datav4.0")
+RUTA_DATOS <- Sys.getenv("RUTA_DATOS", "C:\Users/Usuario/OneDrive - Universidad de los andes/Documentos/ANDES (´,_ ,)/2026-I/Research/Harvard_database/datav4.0")
 stopifnot(dir.exists(RUTA_DATOS))
 dir.create("resultados", showWarnings = FALSE)
 dir.create("salidas_lccm", showWarnings = FALSE)
@@ -151,8 +151,7 @@ ESPECS <- list(
 
 La validación deja aldeas completas fuera: se estima con 4/5 de las aldeas y se predice en las
 restantes, cinco veces. Se usan los mismos cinco pliegues que en los resultados de Python
-(`GroupKFold` de scikit-learn, que reparte las aldeas para balancear el número de hogares). Como ese
-reparto depende de cómo se desempatan aldeas del mismo tamaño, se fija aquí explícitamente.
+(`GroupKFold` de scikit-learn, que reparte las aldeas para balancear el número de hogares). 
 
 ```{r pliegues}
 PLIEGUE_ALDEA <- c(
