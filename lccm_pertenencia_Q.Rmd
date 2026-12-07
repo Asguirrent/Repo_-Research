@@ -35,9 +35,11 @@ están en otro lugar, cambie `RUTA_DATOS` abajo.
 library(apollo)
 library(matrixStats)
 
-RUTA_DATOS <- Sys.getenv("RUTA_DATOS", "C:\Users/Usuario/OneDrive - Universidad de los andes/Documentos/ANDES (´,_ ,)/2026-I/Research/Harvard_database/datav4.0")
+RUTA_DATOS <- Sys.getenv("RUTA_DATOS", "../../2026-I/Research/Harvard_database/datav4.0")
+
 stopifnot(dir.exists(RUTA_DATOS))
 dir.create("resultados", showWarnings = FALSE)
+#SI SE BORRA ESTA CARPETA ENTONCES SE CORRE EL MODELO NUEVAMENTE (tarda unas horitas en un pc como el mio)
 dir.create("salidas_lccm", showWarnings = FALSE)
 
 N_ARRANQUES <- 20        
